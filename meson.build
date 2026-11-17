@@ -1238,9 +1238,11 @@ if not get_option('slirp').auto() or have_system
     slirp_cflags += ['-DLIBSLIRP_STATIC'] 
   endif
 
-  slirp = declare_dependency(dependencies: [slirp_dep],
-                          compile_args: slirp_cflags,
-                          version: slirp_dep.version())
+  if slirp_dep.found()
+    slirp = declare_dependency(dependencies: [slirp_dep],
+                            compile_args: slirp_cflags,
+                            version: slirp_dep.version())
+  endif
 
   # slirp < 4.7 is incompatible with CFI support in QEMU.  This is because
   # it passes function pointers within libslirp as callbacks for timers.
@@ -1830,7 +1832,8 @@ if not gnutls_crypto.found()
     if gcrypt.found() and get_option('prefer_static')
       gcrypt = declare_dependency(dependencies:
         [gcrypt,
-         cc.find_library('gpg-error', required: true)],
+         host_os == 'emscripten' ? dependency('gpg-error', required: true)
+                                 : cc.find_library('gpg-error', required: true)],
         version: gcrypt.version())
     endif
     crypto_sm4 = gcrypt

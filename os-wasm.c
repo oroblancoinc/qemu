@@ -91,29 +91,28 @@ void os_setup_limits(void)
         return;
     }
 }
-int os_mlock(bool on_fault)
+int os_mlock(void)
 {
-#ifdef HAVE_MLOCKALL
-    int ret = 0;
-    int flags = MCL_CURRENT | MCL_FUTURE;
-
-    if (on_fault) {
-#ifdef HAVE_MLOCK_ONFAULT
-        flags |= MCL_ONFAULT;
-#else
-        error_report("mlockall: on_fault not supported");
-        return -EINVAL;
-#endif
-    }
-
-    ret = mlockall(flags);
-    if (ret < 0) {
-        error_report("mlockall: %s", strerror(errno));
-    }
-
-    return ret;
-#else
-    (void)on_fault;
     return -ENOSYS;
-#endif
+}
+
+/*
+ * Emscripten declares getrandom() in <sys/random.h> but only implements
+ * getentropy(). libgcrypt's entropy gatherer calls getrandom().
+ */
+#include <sys/random.h>
+
+ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
+{
+    size_t done = 0;
+
+    while (done < buflen) {
+        size_t n = MIN(buflen - done, 256);
+
+        if (getentropy((char *)buf + done, n) < 0) {
+            return -1;
+        }
+        done += n;
+    }
+    return buflen;
 }
