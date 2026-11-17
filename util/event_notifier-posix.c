@@ -109,6 +109,9 @@ int event_notifier_set(EventNotifier *e)
     if (!e->initialized) {
         return -1;
     }
+#ifdef EMSCRIPTEN
+    qemu_wasm_main_loop_wake();
+#endif
 
     do {
         ret = write(e->wfd, &value, sizeof(value));

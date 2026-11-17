@@ -37,6 +37,39 @@
 
 #ifndef _WIN32
 #include <sys/wait.h>
+#ifdef EMSCRIPTEN
+#include <emscripten/threading.h>
+
+/* Longest sleep between two polls of the file descriptors, in ms */
+#define WASM_MAIN_LOOP_MAX_SLEEP_MS 1.0
+
+static uint32_t wasm_main_loop_wake_flag;
+
+void qemu_wasm_main_loop_wake(void)
+{
+    if (!qatomic_xchg(&wasm_main_loop_wake_flag, 1)) {
+        emscripten_futex_wake(&wasm_main_loop_wake_flag, 1);
+    }
+}
+
+/*
+ * poll() returns immediately on Emscripten, whatever the timeout. Without
+ * anything else the main loop would spin, with every iteration making a
+ * synchronous call into the browser's main thread and taking the BQL. Sleep
+ * for the poll timeout instead, but for no longer than
+ * WASM_MAIN_LOOP_MAX_SLEEP_MS because file descriptors becoming ready cannot
+ * wake us up; EventNotifiers (timer re-arming, bottom halves, ...) can.
+ */
+static void wasm_main_loop_sleep(int64_t timeout_ns)
+{
+    double ms = WASM_MAIN_LOOP_MAX_SLEEP_MS;
+
+    if (timeout_ns >= 0 && timeout_ns < ms * SCALE_MS) {
+        ms = (double)timeout_ns / SCALE_MS;
+    }
+    emscripten_futex_wait(&wasm_main_loop_wake_flag, 0, ms);
+}
+#endif
 #endif
 
 #ifndef _WIN32
@@ -297,12 +330,20 @@ static int os_host_main_loop_wait(int64_t timeout)
 
     g_main_context_acquire(context);
 
+#ifdef EMSCRIPTEN
+    qatomic_set(&wasm_main_loop_wake_flag, 0);
+#endif
     glib_pollfds_fill(&timeout);
 
     bql_unlock();
     replay_mutex_unlock();
 
     ret = qemu_poll_ns((GPollFD *)gpollfds->data, gpollfds->len, timeout);
+#ifdef EMSCRIPTEN
+    if (ret == 0 && timeout != 0) {
+        wasm_main_loop_sleep(timeout);
+    }
+#endif
 
     replay_mutex_lock();
     bql_lock();
