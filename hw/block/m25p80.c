@@ -579,6 +579,12 @@ static void flash_sync_page(Flash *s, int page)
         return;
     }
 
+#ifdef EMSCRIPTEN
+    /* No coroutines on the vCPU thread, see blk_pwrite_direct() */
+    blk_pwrite_direct(s->blk, page * s->pi->page_size, s->pi->page_size,
+                      s->storage + page * s->pi->page_size);
+    return;
+#endif
     iov = g_new(QEMUIOVector, 1);
     qemu_iovec_init(iov, 1);
     qemu_iovec_add(iov, s->storage + page * s->pi->page_size,
@@ -596,6 +602,10 @@ static inline void flash_sync_area(Flash *s, int64_t off, int64_t len)
     }
 
     assert(!(len % BDRV_SECTOR_SIZE));
+#ifdef EMSCRIPTEN
+    blk_pwrite_direct(s->blk, off, len, s->storage + off);
+    return;
+#endif
     iov = g_new(QEMUIOVector, 1);
     qemu_iovec_init(iov, 1);
     qemu_iovec_add(iov, s->storage + off, len);

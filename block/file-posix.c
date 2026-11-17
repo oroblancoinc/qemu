@@ -3883,6 +3883,17 @@ raw_co_copy_range_to(BlockDriverState *bs,
     return raw_thread_pool_submit(handle_aiocb_copy_range, &acb);
 }
 
+#ifdef EMSCRIPTEN
+extern BlockDriver bdrv_file;
+
+int bdrv_file_emscripten_fd(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    return bs->drv == &bdrv_file ? s->fd : -1;
+}
+#endif
+
 BlockDriver bdrv_file = {
     .format_name = "file",
     .protocol_name = "file",

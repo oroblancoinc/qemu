@@ -80,7 +80,7 @@ static inline void esp32c3_write_mmu_value(ESP32C3CacheState *s, hwaddr reg_addr
             }
         } else {
             if (s->flash_blk != NULL) {
-                blk_pread(s->flash_blk, physical_address, ESP32C3_PAGE_SIZE, cache_data, 0);
+                blk_pread_direct(s->flash_blk, physical_address, ESP32C3_PAGE_SIZE, cache_data);
             }
             if (xts_aes_class->is_flash_enc_enabled(s->xts_aes)) {
                 xts_aes_class->decrypt(s->xts_aes, physical_address, cache_data, ESP32C3_PAGE_SIZE);
