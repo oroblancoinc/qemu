@@ -34,7 +34,7 @@
 
 #include "qemu/error-report.h"
 #include "qemu/log.h"
-#include "system/runstate.h"
+#include "sysemu/runstate.h"
 #include "qemu/cutils.h"
 
 void os_setup_post(void){}
