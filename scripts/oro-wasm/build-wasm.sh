@@ -2,6 +2,12 @@
 # Build the Oro/Espressif QEMU (esp32c3 machine) for WebAssembly with Emscripten.
 #
 #   scripts/oro-wasm/build-wasm.sh [deps|configure|build|all]
+#   scripts/oro-wasm/build-wasm.sh env CMD...     run CMD in the build environment
+#
+# Output: $BUILD/qemu-system-riscv32.{js,wasm,worker.mjs}. Boot it under Node
+# with scripts/oro-wasm/run-node.mjs. Link options (memory size, -O level,
+# exported runtime methods) are in configs/meson/emscripten.txt; add
+# '--profiling-funcs' there to get function names in wasm stack traces.
 #
 # Environment (all optional):
 #   EMSDK       emsdk checkout               (default ~/emsdk)
@@ -10,6 +16,7 @@
 #   DEPS        scratch dir for dependencies (default ~/src/qemu-wasm-deps)
 #   BUILD       QEMU build dir               (default <qemu>/build-wasm)
 #   JOBS        compile jobs                 (default 4; the link is one job)
+#   QEMU_CONFIGURE_EXTRA  extra arguments for QEMU's configure
 #
 # Host packages: autoconf automake libtool pkg-config ninja-build curl xz-utils
 #                python3-venv libglib2.0-dev gettext texinfo

@@ -12,7 +12,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const opts = { build: path.resolve(here, '../../build-wasm'), flash: null, sd: null, rom: path.resolve(here, '../../pc-bios/esp32c3-rom.bin'), machine: 'esp32c3', serial: 'js' };
+const opts = { build: path.resolve(here, '../../build-wasm'), flash: null, sd: null, rom: path.resolve(here, '../../pc-bios/esp32c3-rom.bin'), machine: 'esp32c3', serial: 'js', pcm: null };
 let extra = [];
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
@@ -65,13 +65,27 @@ const serialArgs = opts.serial === 'js'
   ? ['-chardev', `file,id=ser0,path=${SERIAL_DEV},input-path=${SERIAL_DEV}`, '-serial', 'chardev:ser0']
   : ['-serial', opts.serial];
 
+// Optional I2S PCM capture (--pcm FILE): the I2S model writes the PCM it drains
+// to a chardev; give it a JS-backed device the same way as the serial port.
+const I2S_DEV = '/dev/oro-i2s';
+const pcmArgs = opts.pcm
+  ? ['-chardev', `file,id=i2s,path=${I2S_DEV}`, '-global', 'driver=esp32c3.i2s,property=chardev,value=i2s']
+  : [];
+function registerPcmSink(m, onPcm) {
+  const dev = m.FS.makedev(64, 1);
+  m.FS.registerDevice(dev, {
+    write(stream, buffer, offset, length) { onPcm(buffer.slice(offset, offset + length)); return length; },
+  });
+  m.FS.mkdev(I2S_DEV, dev);
+}
+
 const qemuArgs = [
   '-M', opts.machine,
   '-L', '/pc-bios',
   '-drive', 'file=/flash.bin,if=mtd,format=raw',
   ...(opts.sd ? ['-drive', 'file=/sd.img,if=sd,index=1,format=raw'] : []),
   '-global', 'driver=timer.esp32c3.timg,property=wdt_disable,value=true',
-  '-nographic', ...serialArgs, '-monitor', 'none',
+  '-nographic', ...serialArgs, ...pcmArgs, '-monitor', 'none',
   ...extra,
 ];
 
@@ -83,6 +97,10 @@ await createQemu({
     m.FS.writeFile('/pc-bios/esp32c3-rom.bin', fs.readFileSync(opts.rom));
     m.FS.writeFile('/flash.bin', fs.readFileSync(opts.flash));
     if (opts.sd) m.FS.writeFile('/sd.img', fs.readFileSync(opts.sd));
+    if (opts.pcm) {
+      const pcmFd = fs.openSync(opts.pcm, 'w');
+      registerPcmSink(m, (bytes) => fs.writeSync(pcmFd, bytes));
+    }
     if (opts.serial === 'js') {
       registerSerial(m, (bytes) => fs.writeSync(1, bytes));
       process.stdin.on('data', serialWrite);
