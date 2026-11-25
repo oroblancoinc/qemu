@@ -31,6 +31,10 @@
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 OBJECT_DECLARE_SIMPLE_TYPE(OroI2CChipState, ORO_I2C_CHIP)
 
 #define ORO_I2C_CHIP_NREGS 256
@@ -48,7 +52,64 @@ struct OroI2CChipState {
     uint8_t regs[ORO_I2C_CHIP_NREGS];
     uint8_t ptr;
     bool expect_reg;
+
+#ifdef __EMSCRIPTEN__
+    /* The write transaction in progress, reported to the page when it ends */
+    uint8_t tx_reg;
+    uint16_t tx_len;
+    uint8_t tx_data[ORO_I2C_CHIP_NREGS];
+#endif
 };
+
+#ifdef __EMSCRIPTEN__
+/*
+ * Register writes, as seen on the bus, for a web page that draws the board.
+ *
+ * The flat register file above is enough for the firmware (it only needs
+ * sane read-backs), but not for showing what an LED driver would display:
+ * paged chips reuse the same indices for different things. So every write
+ * transaction is appended to a ring in the (shared) wasm memory as
+ *     [address, first register, length - 1, data...]
+ * and the page replays them into its own chip models. "head" counts bytes
+ * ever written; the reader keeps its own position and detects being lapped.
+ * Writers hold the BQL, so there is one writer at a time.
+ */
+#define ORO_I2C_JS_RING_SIZE (1u << 18)
+
+static struct {
+    uint32_t head;
+    uint32_t size;
+    uint8_t data[ORO_I2C_JS_RING_SIZE];
+} oro_i2c_js_ring = { .size = ORO_I2C_JS_RING_SIZE };
+
+EMSCRIPTEN_KEEPALIVE void *oro_i2c_js_ring_ptr(void);
+void *oro_i2c_js_ring_ptr(void)
+{
+    return &oro_i2c_js_ring;
+}
+
+static void oro_i2c_js_put(uint32_t *pos, uint8_t byte)
+{
+    oro_i2c_js_ring.data[(*pos)++ & (ORO_I2C_JS_RING_SIZE - 1)] = byte;
+}
+
+static void oro_i2c_js_flush(OroI2CChipState *s)
+{
+    uint32_t pos = qatomic_read(&oro_i2c_js_ring.head);
+
+    if (s->tx_len == 0) {
+        return;
+    }
+    oro_i2c_js_put(&pos, I2C_SLAVE(s)->address);
+    oro_i2c_js_put(&pos, s->tx_reg);
+    oro_i2c_js_put(&pos, s->tx_len - 1);
+    for (unsigned i = 0; i < s->tx_len; i++) {
+        oro_i2c_js_put(&pos, s->tx_data[i]);
+    }
+    qatomic_set(&oro_i2c_js_ring.head, pos);
+    s->tx_len = 0;
+}
+#endif
 
 static const char *oro_i2c_chip_name(OroI2CChipState *s)
 {
@@ -58,6 +119,10 @@ static const char *oro_i2c_chip_name(OroI2CChipState *s)
 static int oro_i2c_chip_event(I2CSlave *i2c, enum i2c_event event)
 {
     OroI2CChipState *s = ORO_I2C_CHIP(i2c);
+
+#ifdef __EMSCRIPTEN__
+    oro_i2c_js_flush(s);
+#endif
 
     switch (event) {
     case I2C_START_SEND:
@@ -113,6 +178,16 @@ static int oro_i2c_chip_send(I2CSlave *i2c, uint8_t data)
 #if ORO_I2C_CHIP_DEBUG
     info_report("[%s @0x%02x] WRITE reg 0x%02x = 0x%02x",
                 oro_i2c_chip_name(s), i2c->address, s->ptr, data);
+#endif
+
+#ifdef __EMSCRIPTEN__
+    if (s->tx_len == ORO_I2C_CHIP_NREGS) {
+        oro_i2c_js_flush(s);
+    }
+    if (s->tx_len == 0) {
+        s->tx_reg = s->ptr;
+    }
+    s->tx_data[s->tx_len++] = data;
 #endif
 
     s->regs[s->ptr] = data;
