@@ -40,6 +40,22 @@
 #include "hw/dma/esp_gdma.h"
 #include "hw/audio/esp32c3_i2s.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+
+/*
+ * For a web page playing the PCM stream: the data rate the guest programmed
+ * (bytes per second, 0 until configured) and whether TX is mono.
+ */
+static uint32_t oro_i2s_js_info[2];
+
+EMSCRIPTEN_KEEPALIVE void *oro_i2s_js_info_ptr(void);
+void *oro_i2s_js_info_ptr(void)
+{
+    return oro_i2s_js_info;
+}
+#endif
+
 #define I2S_WARNING 0
 #define I2S_DEBUG   0
 
@@ -71,9 +87,8 @@ static void esp32c3_i2s_update_irq(Esp32C3I2SState *s)
  * mclk = src_clk / clkm_div. For software-mono the DMA buffer carries a single
  * channel that hardware duplicates across both slots, so the data rate is halved.
  *
- * The fractional part of the MCLK divider (x/y/z) is intentionally ignored: the
- * integer divider already places pacing within ~1% of the true 44.1/48 kHz rate,
- * and audio data correctness does not depend on pacing at all.
+ * The fractional part of the MCLK divider is included: a web page playing
+ * the stream takes its sample rate from this figure.
  */
 static uint64_t esp32c3_i2s_tx_byte_rate(Esp32C3I2SState *s)
 {
@@ -88,14 +103,31 @@ static uint64_t esp32c3_i2s_tx_byte_rate(Esp32C3I2SState *s)
     default: src_hz = 160000000; break;  /* external/unknown: assume PLL */
     }
 
+    const uint32_t frac = s->regs[R_I2S_TX_CLKM_DIV_CONF];
     uint32_t clkm_div = FIELD_EX32(clkm, I2S_TX_CLKM_CONF, TX_CLKM_DIV_NUM);
-    uint32_t bck_div  = FIELD_EX32(conf1, I2S_TX_CONF1, TX_BCK_DIV_NUM);
-    if (clkm_div == 0 || bck_div == 0) {
+    /* The register holds the BCK divider minus one (i2s_ll_tx_set_bck_div_num) */
+    uint32_t bck_div  = FIELD_EX32(conf1, I2S_TX_CONF1, TX_BCK_DIV_NUM) + 1;
+    if (clkm_div == 0) {
         return 0;
     }
 
-    uint64_t mclk = src_hz / clkm_div;
-    uint64_t bclk = mclk / bck_div;
+    /*
+     * MCLK divider = N + b/a, encoded as x = a/b - 1, y = a % b, z = b, with
+     * yn1 set when the fraction stored is 1 - b/a (i2s_ll_tx_set_mclk). So
+     * mclk = src * a / (N * a + b), computed without rounding the divider.
+     */
+    uint64_t z = FIELD_EX32(frac, I2S_TX_CLKM_DIV_CONF, TX_CLKM_DIV_Z);
+    uint64_t den = (FIELD_EX32(frac, I2S_TX_CLKM_DIV_CONF, TX_CLKM_DIV_X) + 1) * z +
+                   FIELD_EX32(frac, I2S_TX_CLKM_DIV_CONF, TX_CLKM_DIV_Y);
+    uint64_t num = z;
+    if (z == 0 || den == 0) {
+        num = 0;
+        den = 1;
+    } else if (FIELD_EX32(frac, I2S_TX_CLKM_DIV_CONF, TX_CLKM_DIV_YN1)) {
+        num = den - z;
+    }
+
+    uint64_t bclk = src_hz * den / (clkm_div * den + num) / bck_div;
     uint64_t byte_rate = bclk / 8;
 
     if (FIELD_EX32(conf, I2S_TX_CONF, TX_MONO)) {
@@ -118,7 +150,17 @@ static void esp32c3_i2s_schedule(Esp32C3I2SState *s, uint32_t len)
         }
     }
 
-    timer_mod(&s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
+    /*
+     * Pace from when the previous buffer was due, not from when this tick
+     * happened to run: timer latency would otherwise add up, and the stream
+     * would fall steadily behind real time. After a stall, start afresh.
+     */
+    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (len == 0 || s->tx_due_ns == 0 || now - s->tx_due_ns > 50 * 1000 * 1000) {
+        s->tx_due_ns = now;
+    }
+    s->tx_due_ns += delay_ns;
+    timer_mod(&s->tx_timer, s->tx_due_ns);
 }
 
 /*
@@ -141,6 +183,7 @@ static void esp32c3_i2s_tx_tick(void *opaque)
     if (s->gdma == NULL ||
         !esp_gdma_get_channel_periph(s->gdma, GDMA_I2S0, ESP_GDMA_OUT_IDX, &chan) ||
         !esp_gdma_peek_length(s->gdma, chan, &len) || len == 0) {
+        s->tx_due_ns = 0;
         timer_mod(&s->tx_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ESP32C3_I2S_FALLBACK_NS);
         return;
@@ -149,6 +192,12 @@ static void esp32c3_i2s_tx_tick(void *opaque)
     g_autofree uint8_t *buf = g_malloc(len);
     if (esp_gdma_read_channel(s->gdma, chan, buf, len)) {
         if (qemu_chr_fe_backend_connected(&s->chr)) {
+#ifdef __EMSCRIPTEN__
+            qatomic_set(&oro_i2s_js_info[0],
+                        (uint32_t)esp32c3_i2s_tx_byte_rate(s));
+            qatomic_set(&oro_i2s_js_info[1],
+                        FIELD_EX32(s->regs[R_I2S_TX_CONF], I2S_TX_CONF, TX_MONO));
+#endif
             /* Best-effort: drop the buffer if the sink can't take it all. */
             qemu_chr_fe_write_all(&s->chr, buf, len);
         }
@@ -172,6 +221,7 @@ static void esp32c3_i2s_tx_set_running(Esp32C3I2SState *s, bool running)
     }
 
     s->tx_running = running;
+    s->tx_due_ns = 0;
     if (running) {
         /* Kick off draining as soon as possible. */
         timer_mod(&s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));

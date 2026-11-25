@@ -48,6 +48,7 @@ typedef struct Esp32C3I2SState {
 
     /* Periodic timer that drains one DMA buffer per tick while TX is running. */
     QEMUTimer tx_timer;
+    int64_t tx_due_ns;      /* when the buffer being played ends; 0 = idle */
     bool tx_running;
 
     /* Flat register backing store, indexed by (offset / 4). */
