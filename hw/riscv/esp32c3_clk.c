@@ -19,6 +19,8 @@
 #include "hw/qdev-properties.h"
 #include "hw/riscv/esp32c3_clk.h"
 #include "hw/riscv/esp32c3_clk_defs.h"
+#include "exec/address-spaces.h"
+#include <zlib.h> /* for crc32 */
 
 
 #define CLOCK_DEBUG      0
@@ -47,6 +49,40 @@ static uint32_t esp32c3_clock_get_ext_dev_enc_dec_ctrl(ESP32C3ClockState *s)
     return s->sys_ext_dev_enc_dec_ctrl;
 }
 
+/*
+ * The RTC fast memory CRC unit.
+ *
+ * Going into deep sleep, the firmware has the chip checksum RTC fast memory
+ * (where a wake stub would live), waits for RTC_MEM_CRC_FINISH and stores the
+ * result in an RTC register; the ROM repeats the calculation after the wake
+ * reset and runs the stub only if the two agree. Without the unit the wait
+ * never ends and the guest never reaches the write that puts it to sleep.
+ *
+ * ADDR and LEN count 32-bit words, LEN one less than the length. The result
+ * is only ever compared with another result of this unit, so what matters is
+ * that it is a checksum of the memory; that it is the silicon's own polynomial
+ * has not been checked.
+ */
+#define ESP32C3_RTC_FASTMEM_BASE    0x50000000
+#define ESP32C3_RTC_FASTMEM_SIZE    0x2000
+
+static void esp32c3_clock_rtc_mem_crc(ESP32C3ClockState *s)
+{
+    const uint32_t start = FIELD_EX32(s->rtc_fastmem_config, SYSTEM_RTC_FASTMEM_CONFIG, RTC_MEM_CRC_ADDR) * 4;
+    uint32_t len = (FIELD_EX32(s->rtc_fastmem_config, SYSTEM_RTC_FASTMEM_CONFIG, RTC_MEM_CRC_LEN) + 1) * 4;
+    uint8_t buf[ESP32C3_RTC_FASTMEM_SIZE];
+
+    s->rtc_fastmem_crc = 0;
+    if (start < ESP32C3_RTC_FASTMEM_SIZE) {
+        len = MIN(len, ESP32C3_RTC_FASTMEM_SIZE - start);
+        if (address_space_read(&address_space_memory, ESP32C3_RTC_FASTMEM_BASE + start,
+                               MEMTXATTRS_UNSPECIFIED, buf, len) == MEMTX_OK) {
+            s->rtc_fastmem_crc = crc32(0, buf, len);
+        }
+    }
+    s->rtc_fastmem_config = FIELD_DP32(s->rtc_fastmem_config, SYSTEM_RTC_FASTMEM_CONFIG, RTC_MEM_CRC_FINISH, 1);
+}
+
 static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
 {
     ESP32C3ClockState *s = ESP32C3_CLOCK(opaque);
@@ -67,6 +103,12 @@ static uint64_t esp32c3_clock_read(void *opaque, hwaddr addr, unsigned int size)
             break;
         case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
             r = s->sys_ext_dev_enc_dec_ctrl;
+            break;
+        case A_SYSTEM_RTC_FASTMEM_CONFIG:
+            r = s->rtc_fastmem_config;
+            break;
+        case A_SYSTEM_RTC_FASTMEM_CRC:
+            r = s->rtc_fastmem_crc;
             break;
         default:
 #if CLOCK_WARNING
@@ -91,6 +133,13 @@ static void esp32c3_clock_write(void *opaque, hwaddr addr, uint64_t value,
             break;
         case A_SYSTEM_EXTERNAL_DEVICE_ENCRYPT_DECRYPT_CONTROL:
             s->sys_ext_dev_enc_dec_ctrl = value;
+            break;
+        case A_SYSTEM_RTC_FASTMEM_CONFIG:
+            /* FINISH is read-only and belongs to the calculation START began */
+            s->rtc_fastmem_config = FIELD_DP32(value, SYSTEM_RTC_FASTMEM_CONFIG, RTC_MEM_CRC_FINISH, 0);
+            if (FIELD_EX32(value, SYSTEM_RTC_FASTMEM_CONFIG, RTC_MEM_CRC_START)) {
+                esp32c3_clock_rtc_mem_crc(s);
+            }
             break;
         default:
 #if CLOCK_WARNING
@@ -118,6 +167,9 @@ static void esp32c3_clock_reset_hold(Object *obj, ResetType type)
     /* Divider for PLL clock and APB  frequency */
     s->cpuperconf = (ESP32C3_PERIOD_SEL_80 << R_SYSTEM_CPU_PER_CONF_CPUPERIOD_SEL_SHIFT) |
                     (ESP32C3_FREQ_SEL_PLL_480 << R_SYSTEM_CPU_PER_CONF_PLL_FREQ_SEL_SHIFT);
+
+    s->rtc_fastmem_config = 0;
+    s->rtc_fastmem_crc = 0;
 
     /* Initialize the IRQs */
     s->levels = 0;
