@@ -3,6 +3,7 @@
 #include "hw/hw.h"
 #include "hw/sysbus.h"
 #include "hw/registerfields.h"
+#include "qemu/notify.h"
 
 #define TYPE_ESP32C3_RTC_CNTL "misc.esp32c3.rtc_cntl"
 #define ESP32C3_RTC_CNTL(obj) OBJECT_CHECK(ESP32C3RtcCntlState, (obj), TYPE_ESP32C3_RTC_CNTL)
@@ -54,6 +55,13 @@ typedef struct ESP32C3RtcCntlState {
     ESP32C3ResetReason reason;
     /* IRQ used to notify the machine that we need a reset */
     qemu_irq cpu_reset;
+
+    /* Deep sleep, see esp32c3_rtc_cntl_deep_sleep() */
+    uint32_t dig_pwc;
+    uint32_t wakeup_state;
+    uint32_t wakeup_cause;
+    bool deep_sleep;
+    Notifier wakeup;
 
 } ESP32C3RtcCntlState;
 

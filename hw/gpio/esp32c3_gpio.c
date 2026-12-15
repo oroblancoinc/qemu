@@ -140,13 +140,18 @@ static uint64_t esp32c3_gpio_read(void *opaque, hwaddr addr, unsigned int size)
         break;
     case GPIO_IN_REG:
         /*
-         * No input latch is modelled, so a pad reads back what the guest
-         * drives -- minus any pad an external device is pulling low, which is
-         * the open-drain wired-AND a bit-banged I2C slave's ACK arrives on.
-         * With nothing attached ext_od_low is 0 and this is the plain
-         * loopback it has always been.
+         * No input latch is modelled. A pad the guest drives reads back what
+         * it drives. A pad it has left as an input reads high: every input
+         * the boards use (buttons, interrupt lines) idles high on a pull-up
+         * and is active low, so "nothing is happening" is a 1. Reading the
+         * output latch there instead returned 0, i.e. every button held and
+         * every wake line already asserted.
+         *
+         * Either way a pad an external device is pulling low reads low, which
+         * is the open-drain wired-AND a bit-banged I2C slave's ACK arrives on.
          */
-        r = s->gpio_out & ~s->ext_od_low;
+        r = ((s->gpio_out & s->gpio_enable) | ~s->gpio_enable) &
+            ((1u << ESP32C3_GPIO_COUNT) - 1) & ~s->ext_od_low;
         break;
     case GPIO_FUNC_IN_SEL_CFG_FIRST ... GPIO_FUNC_IN_SEL_CFG_LAST:
         r = s->func_in_sel_cfg[(addr - GPIO_FUNC_IN_SEL_CFG_FIRST) / 4];

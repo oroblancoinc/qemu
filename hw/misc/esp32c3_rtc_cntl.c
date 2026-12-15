@@ -17,6 +17,7 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/misc/esp32c3_rtc_cntl.h"
+#include "sysemu/runstate.h"
 
 
 #define RTCCNTL_DEBUG     0
@@ -36,6 +37,47 @@ static void esp32c3_reset_request(void *opaque, int n, int level)
 }
 
 
+/*
+ * Deep sleep.
+ *
+ * esp_deep_sleep_start() powers the digital domain down (DIG_PWC.DG_WRAP_PD_EN)
+ * and sets STATE0.SLEEP_EN; the chip stops there and comes back through reset
+ * when a wake source fires. Without a model the guest instead spins, interrupts
+ * off, on a wake flag nothing will ever raise: forever, or until the interrupt
+ * watchdog panics it if that is enabled.
+ *
+ * The machine is suspended here instead, the way a PC machine handles S3: the
+ * CPU stops, the run state becomes "suspended" (QMP event SUSPEND), and a
+ * wakeup request (QMP system_wakeup, event WAKEUP) resets it with the
+ * deep-sleep reset reason, which is what the ROM and
+ * esp_sleep_get_wakeup_cause() look for. The wake is reported as a GPIO one when the guest armed GPIO wake, the
+ * only source a board's buttons use. Timer wake is not modelled: a sleep armed
+ * with nothing else lasts until it is woken from outside.
+ *
+ * Light sleep (SLEEP_EN without the power-down) is left as it was.
+ */
+#define RTC_WAKEUP_GPIO_TRIG    (1u << 2)
+
+static void esp32c3_rtc_cntl_deep_sleep(ESP32C3RtcCntlState *s)
+{
+    s->deep_sleep = true;
+    qemu_system_suspend_request();
+}
+
+static void esp32c3_rtc_cntl_wakeup(Notifier *notifier, void *data)
+{
+    ESP32C3RtcCntlState *s = container_of(notifier, ESP32C3RtcCntlState, wakeup);
+    const uint32_t armed = FIELD_EX32(s->wakeup_state, RTC_CNTL_RTC_WAKEUP_STATE, RTC_WAKEUP_ENA);
+
+    if (!s->deep_sleep) {
+        return;
+    }
+    s->deep_sleep = false;
+    s->wakeup_cause = (armed & RTC_WAKEUP_GPIO_TRIG) ? RTC_WAKEUP_GPIO_TRIG : armed;
+    esp32c3_reset_request(s, ESP32C3_DEEPSLEEP_RESET, 1);
+}
+
+
 static uint64_t esp32c3_rtc_cntl_read(void* opaque, hwaddr addr, unsigned int size)
 {
     ESP32C3RtcCntlState *s = ESP32C3_RTC_CNTL(opaque);
@@ -47,6 +89,15 @@ static uint64_t esp32c3_rtc_cntl_read(void* opaque, hwaddr addr, unsigned int si
             break;
         case A_RTC_CNTL_RTC_RESET_STATE:
             r = s->reason;
+            break;
+        case A_RTC_CNTL_DIG_PWC:
+            r = s->dig_pwc;
+            break;
+        case A_RTC_CNTL_RTC_WAKEUP_STATE:
+            r = s->wakeup_state;
+            break;
+        case A_RTC_CNTL_RTC_SLP_WAKEUP_CAUSE:
+            r = s->wakeup_cause;
             break;
 
         case A_RTC_CNTL_RTC_STORE0:
@@ -92,6 +143,19 @@ static void esp32c3_rtc_cntl_write(void* opaque, hwaddr addr, uint64_t value, un
             }
             break;
 
+        case A_RTC_CNTL_DIG_PWC:
+            s->dig_pwc = value;
+            break;
+        case A_RTC_CNTL_RTC_WAKEUP_STATE:
+            s->wakeup_state = value;
+            break;
+        case A_RTC_CNTL_RTC_STATE0:
+            if (FIELD_EX32(c_value, RTC_CNTL_RTC_STATE0, SLEEP_EN) &&
+                FIELD_EX32(s->dig_pwc, RTC_CNTL_DIG_PWC, DG_WRAP_PD_EN)) {
+                esp32c3_rtc_cntl_deep_sleep(s);
+            }
+            break;
+
         case A_RTC_CNTL_RTC_STORE0:
         case A_RTC_CNTL_RTC_STORE1:
         case A_RTC_CNTL_RTC_STORE2:
@@ -128,6 +192,9 @@ static void esp32c3_rtc_cntl_reset_hold(Object *obj, ResetType type)
     static bool first_boot = true;
     ESP32C3RtcCntlState *s = ESP32C3_RTC_CNTL(obj);
     s->options0 = 0;
+    /* wakeup_cause is what the reset that follows a deep sleep reads back */
+    s->dig_pwc = 0;
+    s->wakeup_state = 0;
 
     if (first_boot) {
         s->reason = ESP32C3_POWERON_RESET;
@@ -142,7 +209,10 @@ static void esp32c3_rtc_cntl_realize(DeviceState *dev, Error **errp)
 {
     ESP32C3RtcCntlState *s = ESP32C3_RTC_CNTL(dev);
     esp32c3_rtc_cntl_reset_hold(OBJECT(dev), RESET_TYPE_COLD);
-    (void) s;
+
+    s->wakeup.notify = esp32c3_rtc_cntl_wakeup;
+    qemu_register_wakeup_notifier(&s->wakeup);
+    qemu_register_wakeup_support();
 }
 
 

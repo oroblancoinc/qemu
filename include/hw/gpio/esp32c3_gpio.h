@@ -27,9 +27,9 @@
 /*
  * GPIO input IRQ name for an external device pulling a pad low, the
  * open-drain case: level 0 means driven low from outside, level 1 released.
- * There is no input latch in this model, so a pad otherwise reads back
- * whatever the guest drives; this is the only way anything outside the guest
- * can put a level on one.
+ * There is no input latch in this model: a pad otherwise reads back what the
+ * guest drives, or high where the guest is not driving it. This is the only
+ * way anything outside the guest can put a level on one.
  */
 #define ESP32C3_GPIO_EXT_OD_IRQ "esp32c3-gpio-ext-od"
 
