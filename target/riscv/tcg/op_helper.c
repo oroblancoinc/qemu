@@ -470,6 +470,10 @@ target_ulong HELPER(mret)(CPURISCVState *env)
                             PRV_M, false);
     }
 
+    if (env->mret_hook) {
+        env->mret_hook(env);
+    }
+
     return retpc;
 }
 

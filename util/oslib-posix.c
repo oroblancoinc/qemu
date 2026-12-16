@@ -59,6 +59,7 @@
 #endif
 
 #include "qemu/memalign.h"
+#include "qemu/memalign.h"
 #include "qemu/mmap-alloc.h"
 
 #define MAX_MEM_PREALLOC_THREAD_COUNT 32
@@ -212,11 +213,21 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *alignment, bool shared,
                                     (noreserve ? QEMU_MAP_NORESERVE : 0);
     size_t align = QEMU_VMALLOC_ALIGN;
 #ifndef EMSCRIPTEN
+#ifndef EMSCRIPTEN
     void *ptr = qemu_ram_mmap(-1, size, align, qemu_map_flags, 0);
 
     if (ptr == MAP_FAILED) {
         return NULL;
     }
+#else
+    /*
+     * qemu_ram_mmap is not implemented for Emscripten. Use qemu_memalign
+     * for the anonymous allocation. noreserve is ignored as there is no swap
+     * space on Emscripten, and shared is ignored as there is no other
+     * processes on Emscripten.
+     */
+    void *ptr = qemu_memalign(align, size);
+#endif
 #else
     /*
      * qemu_ram_mmap is not implemented for Emscripten. Use qemu_memalign
@@ -239,7 +250,16 @@ void qemu_anon_ram_free(void *ptr, size_t size)
 {
     trace_qemu_anon_ram_free(ptr, size);
 #ifndef EMSCRIPTEN
+#ifndef EMSCRIPTEN
     qemu_ram_munmap(-1, ptr, size);
+#else
+    /*
+     * qemu_ram_munmap is not implemented for Emscripten and qemu_memalign
+     * was used for the allocation. Use the corresponding freeing function
+     * here.
+     */
+    qemu_vfree(ptr);
+#endif
 #else
     /*
      * qemu_ram_munmap is not implemented for Emscripten and qemu_memalign
@@ -616,7 +636,15 @@ bool qemu_prealloc_mem(int fd, char *area, size_t sz, int max_threads,
     static gsize initialized;
     int ret;
 #ifndef EMSCRIPTEN
+#ifndef EMSCRIPTEN
     size_t hpagesize = qemu_fd_getpagesize(fd);
+#else
+    /*
+     * mmap-alloc.c is excluded from Emscripten build, so qemu_fd_getpagesize
+     * is unavailable. Fallback to the lower level implementation.
+     */
+    size_t hpagesize = qemu_real_host_page_size();
+#endif
 #else
     /*
      * mmap-alloc.c is excluded from Emscripten build, so qemu_fd_getpagesize

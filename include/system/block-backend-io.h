@@ -146,6 +146,25 @@ int coroutine_fn blk_co_is_allocated_above(BlockBackend *blk,
  * the "I/O or GS" API.
  */
 
+/*
+ * Variants of blk_pread()/blk_pwrite() for device models that do synchronous
+ * I/O from a vCPU thread.
+ *
+ * On Emscripten hosts, a raw image backed by a plain file is accessed with
+ * pread()/pwrite() on its file descriptor, without entering a coroutine:
+ * switching Asyncify fibers underneath the TCG interpreter (below setjmp and
+ * libffi frames) is not reliable, and the files live in memory anyway. In
+ * every other case these are the same as blk_pread()/blk_pwrite().
+ */
+int blk_pread_direct(BlockBackend *blk, int64_t offset, int64_t bytes,
+                     void *buf);
+int blk_pwrite_direct(BlockBackend *blk, int64_t offset, int64_t bytes,
+                      const void *buf);
+#ifdef EMSCRIPTEN
+/* block/file-posix.c: fd of a "file" driver node, or -1 for other drivers */
+int bdrv_file_emscripten_fd(BlockDriverState *bs);
+#endif
+
 int co_wrapper_mixed blk_pread(BlockBackend *blk, int64_t offset,
                                int64_t bytes, void *buf,
                                BdrvRequestFlags flags);

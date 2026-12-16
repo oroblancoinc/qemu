@@ -183,6 +183,9 @@ struct SDState {
     uint32_t erase_end;
     uint8_t pwd[16];
     uint32_t pwd_len;
+
+    /* SPI mode compatibility flags */
+    bool spi_relaxed_mode;  /* Enable relaxed SPI mode for ESP-IDF SDSPI driver */
     uint8_t function_group[6];
     uint8_t current_cmd;
     const char *last_cmd_name;
@@ -1133,7 +1136,7 @@ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
 {
     trace_sdcard_read_block(addr, len);
     addr += sd_part_offset(sd);
-    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+    if (!sd->blk || blk_pread_direct(sd->blk, addr, len, sd->data) < 0) {
         fprintf(stderr, "sd_blk_read: read error on host side\n");
     }
 }
@@ -1142,7 +1145,7 @@ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
 {
     trace_sdcard_write_block(addr, len);
     addr += sd_part_offset(sd);
-    if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+    if (!sd->blk || blk_pwrite_direct(sd->blk, addr, len, sd->data) < 0) {
         fprintf(stderr, "sd_blk_write: write error on host side\n");
     }
 }
@@ -1882,7 +1885,10 @@ static sd_rsp_type_t spi_cmd_SEND_CSD(SDState *sd, SDRequest req)
 
 static sd_rsp_type_t sd_cmd_SEND_CSD(SDState *sd, SDRequest req)
 {
-    if (sd->state != sd_standby_state) {
+    /* In relaxed SPI mode (ESP-IDF), CMD9 works in transfer state too */
+    bool valid_state = (sd->state == sd_standby_state) ||
+                       (sd->spi_relaxed_mode && sd->state == sd_transfer_state);
+    if (!valid_state) {
         return sd_invalid_state_for_cmd(sd, req);
     }
 
@@ -1897,7 +1903,10 @@ static sd_rsp_type_t spi_cmd_SEND_CID(SDState *sd, SDRequest req)
 
 static sd_rsp_type_t sd_cmd_SEND_CID(SDState *sd, SDRequest req)
 {
-    if (sd->state != sd_standby_state) {
+    /* In relaxed SPI mode (ESP-IDF), CMD10 works in transfer state too */
+    bool valid_state = (sd->state == sd_standby_state) ||
+                       (sd->spi_relaxed_mode && sd->state == sd_transfer_state);
+    if (!valid_state) {
         return sd_invalid_state_for_cmd(sd, req);
     }
 
@@ -2552,6 +2561,15 @@ static size_t sd_do_command(SDState *sd, SDRequest *req,
     }
 
     last_state = sd->state;
+
+    /*
+     * In relaxed SPI mode (ESP-IDF), clear "error for current command" bits
+     * at the start of each command. ILLEGAL_COMMAND and COM_CRC_ERROR should
+     * reflect status of THIS command, not a previous command.
+     */
+    if (sd->spi_relaxed_mode) {
+        sd->card_status &= ~CARD_STATUS_B;
+    }
 
     if (sd->expecting_acmd) {
         sd->expecting_acmd = false;
@@ -3234,6 +3252,7 @@ static void emmc_realize(DeviceState *dev, Error **errp)
 
 static const Property sdmmc_common_properties[] = {
     DEFINE_PROP_DRIVE("drive", SDState, blk),
+    DEFINE_PROP_BOOL("spi-relaxed-mode", SDState, spi_relaxed_mode, false),
 };
 
 static const Property sd_properties[] = {

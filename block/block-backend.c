@@ -2885,3 +2885,62 @@ int blk_make_empty(BlockBackend *blk, Error **errp)
 
     return bdrv_make_empty(blk->root, errp);
 }
+
+#ifdef EMSCRIPTEN
+static int blk_emscripten_fd(BlockBackend *blk)
+{
+    BlockDriverState *bs = blk_bs(blk);
+
+    if (qemu_in_coroutine() || !bs || !bs->drv) {
+        return -1;
+    }
+    /* Look through the raw format driver (-drive format=raw) */
+    if (!strcmp(bs->drv->format_name, "raw") && bs->file) {
+        bs = bs->file->bs;
+    }
+    return bdrv_file_emscripten_fd(bs);
+}
+#endif
+
+int blk_pread_direct(BlockBackend *blk, int64_t offset, int64_t bytes,
+                     void *buf)
+{
+#ifdef EMSCRIPTEN
+    int fd = blk_emscripten_fd(blk);
+
+    if (fd >= 0) {
+        ssize_t ret = pread(fd, buf, bytes, offset);
+
+        if (ret < 0) {
+            return -errno;
+        }
+        if (ret < bytes) {
+            memset((char *)buf + ret, 0, bytes - ret);
+        }
+        return 0;
+    }
+#endif
+    return blk_pread(blk, offset, bytes, buf, 0);
+}
+
+int blk_pwrite_direct(BlockBackend *blk, int64_t offset, int64_t bytes,
+                      const void *buf)
+{
+#ifdef EMSCRIPTEN
+    int fd = blk_emscripten_fd(blk);
+
+    if (fd >= 0) {
+        ssize_t ret;
+
+        if (!blk_is_writable(blk)) {
+            return -EPERM;
+        }
+        ret = pwrite(fd, buf, bytes, offset);
+        if (ret < 0) {
+            return -errno;
+        }
+        return ret == bytes ? 0 : -EIO;
+    }
+#endif
+    return blk_pwrite(blk, offset, bytes, buf, 0);
+}

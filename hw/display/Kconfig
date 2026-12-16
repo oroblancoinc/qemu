@@ -140,7 +140,11 @@ config ATI_VGA
 config MACFB
     bool
     select FRAMEBUFFER
+
     depends on NUBUS
+
+config ESP_RGB
+    bool
 
 config XLNX_DISPLAYPORT
     bool
