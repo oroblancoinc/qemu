@@ -113,10 +113,13 @@ void qemu_notify_event(void);
 #ifdef EMSCRIPTEN
 /*
  * Emscripten's poll() never blocks, so the main loop sleeps on a futex
- * between polls instead of spinning. Wake it up early; called whenever an
- * EventNotifier is set.
+ * between polls instead of spinning. Wake it up early; called by aio_notify()
+ * and whenever an EventNotifier is set.
  */
 void qemu_wasm_main_loop_wake(void);
+
+/* Whether @ctx is one of the contexts that the main loop runs. */
+bool qemu_wasm_main_loop_runs(AioContext *ctx);
 #endif
 
 #ifdef _WIN32

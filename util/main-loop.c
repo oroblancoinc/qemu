@@ -39,17 +39,46 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #ifdef EMSCRIPTEN
+#include <emscripten.h>
 #include <emscripten/threading.h>
 
-/* Longest sleep between two polls of the file descriptors, in ms */
-#define WASM_MAIN_LOOP_MAX_SLEEP_MS 1.0
+/*
+ * Time between two polls of the file descriptors.  Emscripten's file system
+ * lives on the browser's main thread, so each poll is a synchronous round trip
+ * to it, and while the page is busy the main loop, with its timers, is stuck.
+ * Only input from the page waits for a poll; timers, bottom halves and other
+ * threads' wakeups do not.
+ *
+ * A page that says when it has input (oro_js_main_loop_ptr()) is polled only
+ * then, and otherwise once in a while in case something else became ready.
+ */
+#define WASM_MAIN_LOOP_POLL_INTERVAL_NS (10 * SCALE_MS)
+#define WASM_MAIN_LOOP_IDLE_POLL_INTERVAL_NS (1000 * SCALE_MS)
 
-static uint32_t wasm_main_loop_wake_flag;
+/* Shared with the page, in this order */
+static struct {
+    uint32_t wake;          /* futex: set to 1 and notified to end the sleep */
+    uint32_t input_pending; /* set by the page while a device has input queued */
+} wasm_main_loop;
+
+static bool wasm_page_signals_input;
+
+/*
+ * For the page: the address of the two words above.  Asking for it is the
+ * promise to keep input_pending up to date from then on, and to wake the loop
+ * after setting it.
+ */
+EMSCRIPTEN_KEEPALIVE void *oro_js_main_loop_ptr(void);
+void *oro_js_main_loop_ptr(void)
+{
+    qatomic_set(&wasm_page_signals_input, true);
+    return &wasm_main_loop;
+}
 
 void qemu_wasm_main_loop_wake(void)
 {
-    if (!qatomic_xchg(&wasm_main_loop_wake_flag, 1)) {
-        emscripten_futex_wake(&wasm_main_loop_wake_flag, 1);
+    if (!qatomic_xchg(&wasm_main_loop.wake, 1)) {
+        emscripten_futex_wake(&wasm_main_loop.wake, 1);
     }
 }
 
@@ -58,19 +87,45 @@ void qemu_wasm_main_loop_wake(void)
  * immediately whatever the timeout, and since then it blocks but notices a
  * write from another thread tens of milliseconds late, which delays every
  * timer re-arm and bottom half. So the file descriptors are polled without
- * blocking and the wait happens here instead, for the poll timeout but for no
- * longer than WASM_MAIN_LOOP_MAX_SLEEP_MS because file descriptors becoming
- * ready cannot wake us up; EventNotifiers (timer re-arming, bottom halves,
- * ...) can.
+ * blocking, at the intervals above, and the wait happens here instead: for the
+ * poll timeout, but for no longer than until the next poll is due because file
+ * descriptors becoming ready cannot wake us up. aio_notify() (timer re-arming,
+ * bottom halves, ...), EventNotifiers and the page can.
  */
-static void wasm_main_loop_sleep(int64_t timeout_ns)
+static int wasm_main_loop_poll(GPollFD *fds, guint nfds, int64_t timeout_ns)
 {
-    double ms = WASM_MAIN_LOOP_MAX_SLEEP_MS;
+    static int64_t last_poll_ns = INT64_MIN / 2;
+    int64_t now = get_clock();
+    int64_t interval = WASM_MAIN_LOOP_POLL_INTERVAL_NS;
+    int64_t wait_ns;
 
-    if (timeout_ns >= 0 && timeout_ns < ms * SCALE_MS) {
-        ms = (double)timeout_ns / SCALE_MS;
+    if (qatomic_read(&wasm_page_signals_input) &&
+        !qatomic_read(&wasm_main_loop.input_pending)) {
+        interval = WASM_MAIN_LOOP_IDLE_POLL_INTERVAL_NS;
     }
-    emscripten_futex_wait(&wasm_main_loop_wake_flag, 0, ms);
+
+    if (now - last_poll_ns >= interval) {
+        int ret = qemu_poll_ns(fds, nfds, 0);
+
+        now = last_poll_ns = get_clock();
+        if (ret != 0) {
+            return ret;
+        }
+    } else {
+        for (guint i = 0; i < nfds; i++) {
+            fds[i].revents = 0;
+        }
+    }
+
+    wait_ns = last_poll_ns + interval - now;
+    if (timeout_ns >= 0) {
+        wait_ns = MIN(wait_ns, timeout_ns);
+    }
+    if (wait_ns > 0) {
+        emscripten_futex_wait(&wasm_main_loop.wake, 0,
+                              (double)wait_ns / SCALE_MS);
+    }
+    return 0;
 }
 #endif
 #endif
@@ -371,7 +426,7 @@ static int os_host_main_loop_wait(int64_t timeout)
     g_main_context_acquire(context);
 
 #ifdef EMSCRIPTEN
-    qatomic_set(&wasm_main_loop_wake_flag, 0);
+    qatomic_set(&wasm_main_loop.wake, 0);
 #endif
     glib_pollfds_fill(&timeout);
 
@@ -379,10 +434,8 @@ static int os_host_main_loop_wait(int64_t timeout)
     replay_mutex_unlock();
 
 #ifdef EMSCRIPTEN
-    ret = qemu_poll_ns((GPollFD *)gpollfds->data, gpollfds->len, 0);
-    if (ret == 0 && timeout != 0) {
-        wasm_main_loop_sleep(timeout);
-    }
+    ret = wasm_main_loop_poll((GPollFD *)gpollfds->data, gpollfds->len,
+                              timeout);
 #else
     ret = qemu_poll_ns((GPollFD *)gpollfds->data, gpollfds->len, timeout);
 #endif
@@ -698,6 +751,13 @@ QEMUBH *qemu_bh_new_full(QEMUBHFunc *cb, void *opaque, const char *name,
  * because iohandlers mustn't be polled by aio_poll(qemu_aio_context).
  */
 static AioContext *iohandler_ctx;
+
+#ifdef EMSCRIPTEN
+bool qemu_wasm_main_loop_runs(AioContext *ctx)
+{
+    return ctx == qemu_aio_context || ctx == iohandler_ctx;
+}
+#endif
 
 static void iohandler_init(void)
 {

@@ -476,6 +476,19 @@ void aio_notify(AioContext *ctx)
      * Pairs with smp_mb() in aio_ctx_prepare or aio_poll.
      */
     smp_mb();
+#ifdef EMSCRIPTEN
+    /*
+     * The notifier is a pipe in Emscripten's file system, where each write
+     * waits for the browser's main thread.  When only the main loop is waiting
+     * (bit 0 of notify_me, see aio_ctx_prepare()), as opposed to an aio_poll(),
+     * its futex is enough: it looks at ctx->bh_list and the timers whenever it
+     * wakes up, whether or not the pipe is readable.
+     */
+    if (qatomic_read(&ctx->notify_me) == 1 && qemu_wasm_main_loop_runs(ctx)) {
+        qemu_wasm_main_loop_wake();
+        return;
+    }
+#endif
     if (qatomic_read(&ctx->notify_me)) {
         event_notifier_set(&ctx->notifier);
     }

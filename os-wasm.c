@@ -124,19 +124,22 @@ int os_mlock(bool on_fault)
  * g_main_context_poll(), so any GMainLoop that is not QEMU's own main loop
  * (qio_channel_wait(), iothreads) would otherwise spin, logging a warning on
  * every iteration.  poll() here only reports what is ready now (see
- * os-wasm-lib.js), so wait by polling at a 1 ms period.
+ * os-wasm-lib.js), so wait by polling.  Each poll() is a round trip to the
+ * browser's main thread: start at a 1 ms period, for the short waits of block
+ * I/O, and back off to 10 ms for threads that are idle (the QMP monitor's).
  */
 int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *timeout,
           const sigset_t *sigmask)
 {
     int64_t deadline = -1;
+    int64_t period = 1000;
 
     if (timeout) {
         deadline = g_get_monotonic_time() +
                    timeout->tv_sec * G_USEC_PER_SEC + timeout->tv_nsec / 1000;
     }
     for (;;) {
-        int64_t left = 1000;
+        int64_t left = period;
         int ret = poll(fds, nfds, 0);
 
         if (ret != 0) {
@@ -149,5 +152,6 @@ int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *timeout,
             }
         }
         g_usleep(left);
+        period = MIN(period * 2, 10000);
     }
 }
