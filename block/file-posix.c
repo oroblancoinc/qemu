@@ -4040,6 +4040,16 @@ BlockDriver bdrv_file = {
     .mutable_opts = mutable_opts,
 };
 
+#ifdef EMSCRIPTEN
+/* The host fd behind a raw "file" node, for the direct pread/pwrite path. */
+int bdrv_file_emscripten_fd(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    return bs->drv == &bdrv_file ? s->fd : -1;
+}
+#endif
+
 /***********************************************/
 /* host device */
 

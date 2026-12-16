@@ -173,7 +173,7 @@ static void esp_rgb_write(void *opaque, hwaddr addr,
 }
 
 
-static void rgb_update(void* opaque)
+static bool rgb_update(void* opaque)
 {
     ESPRgbState* s = (ESPRgbState*) opaque;
 
@@ -206,7 +206,7 @@ static void rgb_update(void* opaque)
 #if RGB_WARNING
             warn_report("[ESP RGB] Invalid color content address or length");
 #endif
-            return;
+            return true;
         }
 
         /* Only perform the copy if the area is valid */
@@ -236,6 +236,8 @@ static void rgb_update(void* opaque)
          * It must set it again to trigger another update. */
         s->update_area = false;
     }
+
+    return true;
 }
 
 

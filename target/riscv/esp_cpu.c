@@ -262,7 +262,9 @@ static RISCVException esp_cpu_csr_read(CPURISCVState *env, int csrno, target_ulo
 }
 
 
-static RISCVException esp_cpu_csr_write(CPURISCVState *env, int csrno, target_ulong new_value) {
+static RISCVException esp_cpu_csr_write(CPURISCVState *env, int csrno,
+                                        target_ulong new_value, uintptr_t ra)
+{
     EspRISCVCPU *s = esp_cpu_riscv_to_cpu(env);
 
     if (csrno == ESP_CPU_CSR_MCYCLE_U) {
@@ -372,7 +374,7 @@ static RISCVException esp_cpu_mie_csr_read(CPURISCVState *env, int csrno,
 }
 
 static RISCVException esp_cpu_mie_csr_write(CPURISCVState *env, int csrno,
-                                            target_ulong new_value)
+                                            target_ulong new_value, uintptr_t ra)
 {
     EspRISCVCPU *s = esp_cpu_riscv_to_cpu(env);
     s->mie_enabled = (uint32_t) new_value;

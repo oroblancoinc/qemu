@@ -54,12 +54,14 @@ void qemu_wasm_main_loop_wake(void)
 }
 
 /*
- * poll() returns immediately on Emscripten, whatever the timeout. Without
- * anything else the main loop would spin, with every iteration making a
- * synchronous call into the browser's main thread and taking the BQL. Sleep
- * for the poll timeout instead, but for no longer than
- * WASM_MAIN_LOOP_MAX_SLEEP_MS because file descriptors becoming ready cannot
- * wake us up; EventNotifiers (timer re-arming, bottom halves, ...) can.
+ * Emscripten's poll() cannot be relied on to wait: before 4.x it returned
+ * immediately whatever the timeout, and since then it blocks but notices a
+ * write from another thread tens of milliseconds late, which delays every
+ * timer re-arm and bottom half. So the file descriptors are polled without
+ * blocking and the wait happens here instead, for the poll timeout but for no
+ * longer than WASM_MAIN_LOOP_MAX_SLEEP_MS because file descriptors becoming
+ * ready cannot wake us up; EventNotifiers (timer re-arming, bottom halves,
+ * ...) can.
  */
 static void wasm_main_loop_sleep(int64_t timeout_ns)
 {
@@ -376,11 +378,13 @@ static int os_host_main_loop_wait(int64_t timeout)
     bql_unlock();
     replay_mutex_unlock();
 
-    ret = qemu_poll_ns((GPollFD *)gpollfds->data, gpollfds->len, timeout);
 #ifdef EMSCRIPTEN
+    ret = qemu_poll_ns((GPollFD *)gpollfds->data, gpollfds->len, 0);
     if (ret == 0 && timeout != 0) {
         wasm_main_loop_sleep(timeout);
     }
+#else
+    ret = qemu_poll_ns((GPollFD *)gpollfds->data, gpollfds->len, timeout);
 #endif
 
     replay_mutex_lock();

@@ -4,16 +4,21 @@
 #   scripts/oro-wasm/build-wasm.sh [deps|configure|build|all]
 #   scripts/oro-wasm/build-wasm.sh env CMD...     run CMD in the build environment
 #
+# QEMU 11 only supports 64-bit hosts, so this is a wasm64 build.
+#
 # Output: $BUILD/qemu-system-riscv32.{js,wasm,worker.mjs}. Boot it under Node
 # with scripts/oro-wasm/run-node.mjs. Link options (memory size, -O level,
 # exported runtime methods) are in configs/meson/emscripten.txt; add
 # '--profiling-funcs' there to get function names in wasm stack traces.
 #
 # Environment (all optional):
-#   EMSDK       emsdk checkout               (default ~/emsdk)
-#   EMSDK_VER   emscripten version           (default 3.1.57; upstream QEMU 10.1
-#               pins 3.1.50, which has no linux-arm64 binaries)
-#   DEPS        scratch dir for dependencies (default ~/src/qemu-wasm-deps)
+#   EMSDK_WASM64  emsdk checkout             (default ~/emsdk-wasm64; $EMSDK is
+#               ignored so a checkout pinned for another tree is left alone)
+#   EMSDK_VER   emscripten version           (default 5.0.2, as upstream QEMU pins)
+#   DEPS        scratch dir for dependencies (default ~/src/qemu-wasm64-deps)
+#   WASM_ADDR   32 (default): wasm64 code lowered to a 32-bit memory at link
+#               time (-sMEMORY64=2), runs wherever wasm32 does.
+#               64: a real 64-bit memory (-sMEMORY64=1).
 #   BUILD       QEMU build dir               (default <qemu>/build-wasm)
 #   JOBS        compile jobs                 (default 4; the link is one job)
 #   QEMU_CONFIGURE_EXTRA  extra arguments for QEMU's configure
@@ -23,9 +28,12 @@
 set -euo pipefail
 
 QEMU_SRC="$(cd "$(dirname "$0")/../.." && pwd)"
-EMSDK="${EMSDK:-$HOME/emsdk}"
-EMSDK_VER="${EMSDK_VER:-3.1.57}"
-DEPS="${DEPS:-$HOME/src/qemu-wasm-deps}"
+# Not $EMSDK: that may name a checkout pinned to another version, and
+# installing ours there would replace it.
+EMSDK="${EMSDK_WASM64:-$HOME/emsdk-wasm64}"
+EMSDK_VER="${EMSDK_VER:-5.0.2}"
+DEPS="${DEPS:-$HOME/src/qemu-wasm64-deps}"
+WASM_ADDR="${WASM_ADDR:-32}"
 BUILD="${BUILD:-$QEMU_SRC/build-wasm}"
 JOBS="${JOBS:-4}"
 TARGET="$DEPS/prefix"
@@ -35,7 +43,7 @@ ZLIB_VERSION=1.3.1
 GLIB_MINOR_VERSION=2.84
 GLIB_VERSION=${GLIB_MINOR_VERSION}.0
 PIXMAN_VERSION=0.44.2
-FFI_VERSION=v3.4.7
+FFI_VERSION=v3.5.2
 MESON_VERSION=1.5.0
 GPGERR_VERSION=1.51
 GCRYPT_VERSION=1.10.3
@@ -62,9 +70,9 @@ setup_env() {
     export PKG_CONFIG_PATH="$TARGET/lib/pkgconfig"
     export PKG_CONFIG_LIBDIR="$TARGET/lib/pkgconfig"
     export EM_PKG_CONFIG_PATH="$PKG_CONFIG_PATH"
-    export CFLAGS="-O3 -pthread -DWASM_BIGINT"
+    export CFLAGS="-O3 -pthread -DWASM_BIGINT -sMEMORY64=1"
     export CXXFLAGS="$CFLAGS"
-    export LDFLAGS="-sWASM_BIGINT -sASYNCIFY=1 -L$TARGET/lib"
+    export LDFLAGS="-sWASM_BIGINT -sASYNCIFY=1 -sMEMORY64=1 -L$TARGET/lib"
 }
 
 meson_list() { printf "'%s', " "$@" | sed 's/, $//'; }
@@ -73,8 +81,8 @@ write_cross() { # $1 = file, $2 = extra cflags
     cat > "$1" <<EOT
 [host_machine]
 system = 'emscripten'
-cpu_family = 'wasm32'
-cpu = 'wasm32'
+cpu_family = 'wasm64'
+cpu = 'wasm64'
 endian = 'little'
 
 [binaries]
@@ -111,7 +119,7 @@ build_libffi() {
     [ -e "$TARGET/lib/libffi.a" ] && return 0
     [ -d "$SRC/libffi" ] || git clone -q --branch "$FFI_VERSION" --depth 1 https://github.com/libffi/libffi "$SRC/libffi"
     (cd "$SRC/libffi" && autoreconf -fiv >/dev/null &&
-        emconfigure ./configure --host=wasm32-unknown-linux \
+        emconfigure ./configure --host=wasm64-unknown-linux \
             --prefix="$TARGET" --enable-static \
             --disable-shared --disable-dependency-tracking \
             --disable-builddir --disable-multi-os-directory \
@@ -175,8 +183,8 @@ build_gpg_error() {
             --prefix="$TARGET" --enable-static --disable-shared \
             --disable-nls --disable-doc --disable-tests --disable-languages \
             --enable-install-gpg-error-config &&
-        (cd src && emcc -DHAVE_CONFIG_H -I. -I.. -pthread gen-posix-lock-obj.c \
-            -o gen-lock.js && node gen-lock.js > syscfg/lock-obj-pub.emscripten.h) &&
+        (cd src && emcc $CFLAGS -DHAVE_CONFIG_H -I. -I.. gen-posix-lock-obj.c \
+            -o gen-lock.js && "${EMSDK_NODE:-node}" gen-lock.js > syscfg/lock-obj-pub.emscripten.h) &&
         emmake make -j"$JOBS" && emmake make install)
 }
 
@@ -186,6 +194,10 @@ build_gcrypt() {
     (cd "$SRC/libgcrypt" &&
         # libgcrypt 1.10's config.sub predates emscripten.
         cp "$SRC/libgpg-error/build-aux/config.sub" build-aux/config.sub &&
+        # emscripten declares getrandom() but does not implement it; fall
+        # back to getentropy().
+        sed -i 's/^#ifdef GRND_RANDOM$/#if defined(GRND_RANDOM) \&\& !defined(__EMSCRIPTEN__)/' \
+            random/rndgetentropy.c &&
         emconfigure ./configure --build="$(./build-aux/config.guess)" \
             --host=wasm32-unknown-emscripten CC_FOR_BUILD=gcc \
             --prefix="$TARGET" --enable-static --disable-shared \
@@ -209,8 +221,10 @@ do_deps() {
 
 do_configure() {
     mkdir -p "$BUILD"
+    local addr=
+    [ "$WASM_ADDR" = 32 ] && addr=--wasm64-32bit-address-limit
     (cd "$BUILD" && emconfigure "$QEMU_SRC/configure" \
-        --static --disable-tools --disable-docs --disable-slirp --disable-werror \
+        --static --cpu=wasm64 $addr --disable-tools --disable-docs --disable-slirp --disable-werror \
         --target-list=riscv32-softmmu --enable-tcg-interpreter \
         --enable-gcrypt --disable-pie --disable-sdl --disable-vnc \
         --disable-guest-agent --disable-capstone --disable-plugins \

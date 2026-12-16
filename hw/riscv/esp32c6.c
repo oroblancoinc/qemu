@@ -205,7 +205,10 @@ static void esp32c6_load_firmware(MachineState *machine)
 
         if (load_result > 0) {
             qemu_log("Loading kernel at address 0x%08" PRIx64 "\n", elf_entry);
-            riscv_load_kernel(machine, &hart, elf_entry, false, NULL);
+            RISCVBootInfo boot_info;
+
+            riscv_boot_info_init(&boot_info, &hart);
+            riscv_load_kernel(machine, &boot_info, elf_entry, false, NULL);
             if (elf_entry != ESP32C6_RESET_ADDRESS) {
                 qdev_prop_set_uint64(DEVICE(&ms->soc), "resetvec", elf_entry);
             }

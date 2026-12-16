@@ -602,6 +602,11 @@ endif
 # Detect support for PT_GNU_RELRO + DT_BIND_NOW.
 # The combination is known as "full relro", because .got.plt is read-only too.
 qemu_ldflags += cc.get_supported_link_arguments('-Wl,-z,relro', '-Wl,-z,now')
+if host_os == 'emscripten'
+  # See os-wasm-lib.js: replaces Emscripten's poll(), which cannot be
+  # called from a pthread in an ASYNCIFY build.
+  qemu_ldflags += ['--js-library', meson.project_source_root() / 'os-wasm-lib.js']
+endif
 
 if host_os == 'windows'
   qemu_ldflags += cc.get_supported_link_arguments('-Wl,--no-seh', '-Wl,--nxcompat')
@@ -1840,7 +1845,8 @@ if not gnutls_crypto.found()
     if gcrypt.found() and get_option('prefer_static')
       gcrypt = declare_dependency(dependencies:
         [gcrypt,
-         cc.find_library('gpg-error', required: true)],
+         host_os == 'emscripten' ? dependency('gpg-error', required: true)
+                                 : cc.find_library('gpg-error', required: true)],
         version: gcrypt.version())
     endif
     crypto_sm4 = gcrypt
