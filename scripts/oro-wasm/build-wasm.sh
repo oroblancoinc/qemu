@@ -19,6 +19,9 @@
 #   WASM_ADDR   32 (default): wasm64 code lowered to a 32-bit memory at link
 #               time (-sMEMORY64=2), runs wherever wasm32 does.
 #               64: a real 64-bit memory (-sMEMORY64=1).
+#   WASM_TCG    jit (default): the wasm TCG backend, which compiles hot guest
+#               blocks to WebAssembly modules at run time.
+#               tci: the TCG bytecode interpreter.
 #   BUILD       QEMU build dir               (default <qemu>/build-wasm)
 #   JOBS        compile jobs                 (default 4; the link is one job)
 #   QEMU_CONFIGURE_EXTRA  extra arguments for QEMU's configure
@@ -34,6 +37,7 @@ EMSDK="${EMSDK_WASM64:-$HOME/emsdk-wasm64}"
 EMSDK_VER="${EMSDK_VER:-5.0.2}"
 DEPS="${DEPS:-$HOME/src/qemu-wasm64-deps}"
 WASM_ADDR="${WASM_ADDR:-32}"
+WASM_TCG="${WASM_TCG:-jit}"
 BUILD="${BUILD:-$QEMU_SRC/build-wasm}"
 JOBS="${JOBS:-4}"
 TARGET="$DEPS/prefix"
@@ -221,11 +225,12 @@ do_deps() {
 
 do_configure() {
     mkdir -p "$BUILD"
-    local addr=
-    [ "$WASM_ADDR" = 32 ] && addr=--wasm64-32bit-address-limit
+    local addr=--disable-wasm64-32bit-address-limit tcg=
+    [ "$WASM_ADDR" = 32 ] && addr=--enable-wasm64-32bit-address-limit
+    [ "$WASM_TCG" = tci ] && tcg=--enable-tcg-interpreter
     (cd "$BUILD" && emconfigure "$QEMU_SRC/configure" \
-        --static --cpu=wasm64 $addr --disable-tools --disable-docs --disable-slirp --disable-werror \
-        --target-list=riscv32-softmmu --enable-tcg-interpreter \
+        --static --cpu=wasm64 $addr $tcg --disable-tools --disable-docs --disable-slirp --disable-werror \
+        --target-list=riscv32-softmmu \
         --enable-gcrypt --disable-pie --disable-sdl --disable-vnc \
         --disable-guest-agent --disable-capstone --disable-plugins \
         --disable-debug-info --disable-dbus-display \
