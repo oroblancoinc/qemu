@@ -209,6 +209,10 @@ struct SDState {
     uint8_t dat_lines;
     bool cmd_line;
     char *preset_auth_key;
+#ifdef EMSCRIPTEN
+    uint8_t *image;         /* copy of the whole card, see sd_load_image() */
+    uint64_t image_size;
+#endif
 };
 
 static void sd_realize(DeviceState *dev, Error **errp);
@@ -1132,10 +1136,50 @@ static const VMStateDescription sd_vmstate = {
     },
 };
 
+#ifdef EMSCRIPTEN
+/* Larger cards are read from the file: wasm memory is 512 MB in all */
+#define SD_IMAGE_MAX_SIZE (128 * MiB)
+
+/*
+ * Emscripten's file system lives on the browser's main thread, so reading the
+ * image file makes the vCPU thread wait for the page, with the BQL held and
+ * thus the main loop's timers stalled too. Keep the card in wasm memory and
+ * read it there. Writes go to both, which keeps the file current.
+ */
+static void sd_load_image(SDState *sd)
+{
+    int64_t size = blk_getlength(sd->blk);
+
+    if (sd_is_emmc(sd) || size <= 0 || size > SD_IMAGE_MAX_SIZE) {
+        return;
+    }
+    sd->image = g_try_malloc(size);
+    if (!sd->image) {
+        return;
+    }
+    if (blk_pread_direct(sd->blk, 0, size, sd->image) < 0) {
+        g_clear_pointer(&sd->image, g_free);
+        return;
+    }
+    sd->image_size = size;
+}
+
+static bool sd_image_has(SDState *sd, uint64_t addr, uint32_t len)
+{
+    return sd->image && addr <= sd->image_size && len <= sd->image_size - addr;
+}
+#endif
+
 static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
 {
     trace_sdcard_read_block(addr, len);
     addr += sd_part_offset(sd);
+#ifdef EMSCRIPTEN
+    if (sd_image_has(sd, addr, len)) {
+        memcpy(sd->data, sd->image + addr, len);
+        return;
+    }
+#endif
     if (!sd->blk || blk_pread_direct(sd->blk, addr, len, sd->data) < 0) {
         fprintf(stderr, "sd_blk_read: read error on host side\n");
     }
@@ -1145,6 +1189,11 @@ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
 {
     trace_sdcard_write_block(addr, len);
     addr += sd_part_offset(sd);
+#ifdef EMSCRIPTEN
+    if (sd_image_has(sd, addr, len)) {
+        memcpy(sd->image + addr, sd->data, len);
+    }
+#endif
     if (!sd->blk || blk_pwrite_direct(sd->blk, addr, len, sd->data) < 0) {
         fprintf(stderr, "sd_blk_write: write error on host side\n");
     }
@@ -3120,6 +3169,9 @@ static void sd_instance_finalize(Object *obj)
     SDState *sd = SDMMC_COMMON(obj);
 
     timer_free(sd->ocr_power_timer);
+#ifdef EMSCRIPTEN
+    g_free(sd->image);
+#endif
 }
 
 static void sd_blk_size_error(SDState *sd, int64_t blk_size,
@@ -3198,6 +3250,9 @@ static void sd_realize(DeviceState *dev, Error **errp)
             return;
         }
         blk_set_dev_ops(sd->blk, &sd_block_ops, sd);
+#ifdef EMSCRIPTEN
+        sd_load_image(sd);
+#endif
     }
     if (!QEMU_IS_ALIGNED(sd->boot_part_size, 128 * KiB) ||
         sd->boot_part_size > 255 * 128 * KiB) {
