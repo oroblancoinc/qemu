@@ -44,15 +44,49 @@
 #include <emscripten.h>
 
 /*
- * For a web page playing the PCM stream: the data rate the guest programmed
- * (bytes per second, 0 until configured) and whether TX is mono.
+ * The PCM stream, for a web page that plays it.
+ *
+ * A chardev would deliver it too, but through Emscripten's file system, where
+ * each write waits for the browser's main thread: a busy page would hold up
+ * the TX timer and be heard. So the PCM is also appended to a ring in the
+ * (shared) wasm memory, which the page's AudioWorklet reads on its own thread.
+ * "head" counts bytes ever written; the reader keeps its own position and
+ * detects being lapped. Writers hold the BQL, so there is one at a time.
  */
-static uint32_t oro_i2s_js_info[2];
+#define ORO_I2S_JS_RING_SIZE (1u << 18)
 
-EMSCRIPTEN_KEEPALIVE void *oro_i2s_js_info_ptr(void);
-void *oro_i2s_js_info_ptr(void)
+static struct {
+    uint32_t head;
+    uint32_t size;
+    uint32_t byte_rate;     /* programmed by the guest, 0 until configured */
+    uint32_t mono;
+    uint8_t data[ORO_I2S_JS_RING_SIZE];
+} oro_i2s_js_ring = { .size = ORO_I2S_JS_RING_SIZE };
+
+EMSCRIPTEN_KEEPALIVE void *oro_i2s_js_ring_ptr(void);
+void *oro_i2s_js_ring_ptr(void)
 {
-    return oro_i2s_js_info;
+    return &oro_i2s_js_ring;
+}
+
+static void oro_i2s_js_write(const uint8_t *buf, uint32_t len,
+                             uint32_t byte_rate, bool mono)
+{
+    uint32_t head = qatomic_read(&oro_i2s_js_ring.head);
+
+    qatomic_set(&oro_i2s_js_ring.byte_rate, byte_rate);
+    qatomic_set(&oro_i2s_js_ring.mono, mono);
+    while (len) {
+        uint32_t at = head & (ORO_I2S_JS_RING_SIZE - 1);
+        uint32_t n = MIN(len, ORO_I2S_JS_RING_SIZE - at);
+
+        memcpy(&oro_i2s_js_ring.data[at], buf, n);
+        buf += n;
+        len -= n;
+        head += n;
+    }
+    /* Publish the data only once it is there */
+    qatomic_store_release(&oro_i2s_js_ring.head, head);
 }
 #endif
 
@@ -191,13 +225,11 @@ static void esp32c3_i2s_tx_tick(void *opaque)
 
     g_autofree uint8_t *buf = g_malloc(len);
     if (esp_gdma_read_channel(s->gdma, chan, buf, len)) {
-        if (qemu_chr_fe_backend_connected(&s->chr)) {
 #ifdef __EMSCRIPTEN__
-            qatomic_set(&oro_i2s_js_info[0],
-                        (uint32_t)esp32c3_i2s_tx_byte_rate(s));
-            qatomic_set(&oro_i2s_js_info[1],
-                        FIELD_EX32(s->regs[R_I2S_TX_CONF], I2S_TX_CONF, TX_MONO));
+        oro_i2s_js_write(buf, len, esp32c3_i2s_tx_byte_rate(s),
+                         FIELD_EX32(s->regs[R_I2S_TX_CONF], I2S_TX_CONF, TX_MONO));
 #endif
+        if (qemu_chr_fe_backend_connected(&s->chr)) {
             /* Best-effort: drop the buffer if the sink can't take it all. */
             qemu_chr_fe_write_all(&s->chr, buf, len);
         }
