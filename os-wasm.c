@@ -31,6 +31,7 @@
 #include <pwd.h>
 #include <grp.h>
 #include <libgen.h>
+#include <poll.h>
 
 #include "qemu/error-report.h"
 #include "qemu/log.h"
@@ -116,4 +117,37 @@ int os_mlock(bool on_fault)
     (void)on_fault;
     return -ENOSYS;
 #endif
+}
+
+/*
+ * Emscripten's ppoll() always fails with ENOSYS.  GLib calls it from
+ * g_main_context_poll(), so any GMainLoop that is not QEMU's own main loop
+ * (qio_channel_wait(), iothreads) would otherwise spin, logging a warning on
+ * every iteration.  poll() here only reports what is ready now (see
+ * os-wasm-lib.js), so wait by polling at a 1 ms period.
+ */
+int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *timeout,
+          const sigset_t *sigmask)
+{
+    int64_t deadline = -1;
+
+    if (timeout) {
+        deadline = g_get_monotonic_time() +
+                   timeout->tv_sec * G_USEC_PER_SEC + timeout->tv_nsec / 1000;
+    }
+    for (;;) {
+        int64_t left = 1000;
+        int ret = poll(fds, nfds, 0);
+
+        if (ret != 0) {
+            return ret;
+        }
+        if (deadline >= 0) {
+            left = MIN(left, deadline - g_get_monotonic_time());
+            if (left <= 0) {
+                return 0;
+            }
+        }
+        g_usleep(left);
+    }
 }
