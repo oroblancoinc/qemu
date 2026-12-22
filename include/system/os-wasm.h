@@ -85,6 +85,12 @@ void *qemu_alloc_stack(size_t *sz);
  */
 void qemu_free_stack(void *stack, size_t sz);
 
+/*
+ * Sets the stack pointer of the calling thread. Emscripten's own, but
+ * declared in none of its public headers.
+ */
+void _emscripten_stack_restore(void *sp);
+
 /* POSIX and Mingw32 differ in the name of the stdio lock functions.  */
 
 static inline void qemu_flockfile(FILE *f)

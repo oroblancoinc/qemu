@@ -49,6 +49,9 @@
 #if !defined(CONFIG_USER_ONLY)
 #include "accel/tcg/iommu.h"
 #endif
+#ifdef EMSCRIPTEN
+#include <emscripten/stack.h>
+#endif
 
 /* -icount align implementation. */
 
@@ -1018,8 +1021,23 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 
 static int cpu_exec_setjmp(CPUState *cpu, SyncClocks *sc)
 {
+#ifdef EMSCRIPTEN
+    uintptr_t sp = emscripten_stack_get_current();
+#endif
+
     /* Prepare setjmp context for exception handling. */
     if (unlikely(sigsetjmp(cpu->jmp_env, 0) != 0)) {
+#ifdef EMSCRIPTEN
+        /*
+         * Emscripten's siglongjmp() sets the stack pointer to what it was
+         * when cpu_exec_loop() was entered. After a coroutine switch that
+         * is when the stack was rewound, with the stack pointer where the
+         * switch left it and not here. Without this, every switch that is
+         * followed by a siglongjmp() loses that much stack until
+         * cpu_exec() returns.
+         */
+        _emscripten_stack_restore((void *)sp);
+#endif
         cpu_exec_longjmp_cleanup(cpu);
     }
 

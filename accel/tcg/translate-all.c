@@ -257,6 +257,57 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
     return tcg_gen_code(tcg_ctx, tb, pc);
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * Where blocks have to end because an instruction in them does device I/O.
+ *
+ * cpu_io_recompile() leaves a block in the middle, to execute the I/O insn in
+ * a block of its own.  Unless the block is changed this happens every time it
+ * runs.  So once it has happened IO_SPLIT_HITS times at the same insn, the
+ * block is translated again to end with that insn, where I/O is allowed.
+ *
+ * This is only a hint: an entry that is lost to another block, or is stale
+ * because the guest's code has changed, costs speed and nothing else.
+ */
+#define IO_SPLIT_BITS 10
+#define IO_SPLIT_HITS 8
+
+typedef struct IOSplit {
+    tb_page_addr_t phys_pc;     /* of the first insn of the block */
+    uint16_t insns;             /* up to and including the I/O insn */
+    uint16_t hits;
+} IOSplit;
+
+static __thread IOSplit io_splits[1 << IO_SPLIT_BITS];
+
+static IOSplit *io_split_entry(tb_page_addr_t phys_pc)
+{
+    /* Insns are at least 2 bytes long on the targets this matters for. */
+    uint32_t h = (uint32_t)(phys_pc >> 1) * 0x9e3779b1u;
+
+    return &io_splits[h >> (32 - IO_SPLIT_BITS)];
+}
+
+/* Note I/O at insn number @insns of @tb; true if @tb is to be split there. */
+static bool io_split_note(TranslationBlock *tb, int insns)
+{
+    tb_page_addr_t phys_pc = tb_page_addr0(tb);
+    IOSplit *e;
+
+    if (phys_pc == -1 || (tb_cflags(tb) & (CF_COUNT_MASK | CF_USE_ICOUNT))) {
+        return false;
+    }
+    e = io_split_entry(phys_pc);
+    if (e->phys_pc != phys_pc || e->insns != insns) {
+        *e = (IOSplit) { .phys_pc = phys_pc, .insns = insns };
+    }
+    if (e->hits < IO_SPLIT_HITS) {
+        e->hits++;
+    }
+    return e->hits == IO_SPLIT_HITS;
+}
+#endif
+
 /* Called with mmap_lock held for user mode emulation.  */
 TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 {
@@ -281,6 +332,15 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     max_insns = s.cflags & CF_COUNT_MASK;
     if (max_insns == 0) {
         max_insns = TCG_MAX_INSNS;
+#ifndef CONFIG_USER_ONLY
+        if (phys_pc != -1 && !(s.cflags & CF_USE_ICOUNT)) {
+            IOSplit *e = io_split_entry(phys_pc);
+
+            if (e->phys_pc == phys_pc && e->hits == IO_SPLIT_HITS) {
+                max_insns = e->insns;
+            }
+        }
+#endif
     }
     QEMU_BUILD_BUG_ON(CF_COUNT_MASK + 1 != TCG_MAX_INSNS);
 
@@ -577,6 +637,8 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
 {
     TranslationBlock *tb;
     const CPUClass *cc = cpu->cc;
+    uint64_t data[INSN_START_WORDS];
+    int insns_left;
     uint32_t n;
 
     tb = tcg_tb_lookup(retaddr);
@@ -585,6 +647,11 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
                   (void *)retaddr);
     }
     cpu_restore_state_from_tb(cpu, tb, retaddr);
+
+    insns_left = cpu_unwind_data_from_tb(tb, retaddr, data);
+    if (insns_left > 0 && io_split_note(tb, tb->icount - insns_left + 1)) {
+        tb_phys_invalidate(tb, -1);
+    }
 
     /*
      * Some guests must re-execute the branch when re-executing a delay
