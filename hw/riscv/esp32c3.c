@@ -188,8 +188,76 @@ static bool addr_in_range(hwaddr addr, hwaddr start, hwaddr end)
     return addr >= start && addr < end;
 }
 
+/*
+ * Radio status registers that Espressif's closed-source PHY library
+ * busy-waits on with no timeout. No radio is modelled, so with a constant
+ * value the guest spins forever inside the library call.
+ *
+ * The ESP-IDF API this was found with is esp_phy_rftest_init()
+ * (esp_phy_cert_test.h, CONFIG_ESP_PHY_ENABLE_CERT_TEST), which puts the
+ * PHY in RF certification test mode and must run before esp_phy_wifi_tx(),
+ * esp_phy_wifi_rx(), esp_phy_wifi_tx_tone(), esp_phy_ble_tx(),
+ * esp_phy_ble_rx() and esp_phy_bt_tx_tone(). It never returns without
+ * this. Its call chain, and where each register is waited on:
+ *
+ *   esp_phy_rftest_init -> rftest_init
+ *     -> phy_init -> register_chipv7_phy   (full PHY calibration)
+ *          ram_pkdet_vol_start   0x6000e050  bits 26..24 == 7
+ *          txdc_cal_v70          0x6000e04c  bit 24 set
+ *          ram_iq_est_enable     0x60006174  bit 16 set
+ *     -> mac_init                0x60033d14  bit 0 set
+ *
+ * register_chipv7_phy() is also the calibration that esp_phy_enable() runs
+ * when the normal stacks start the radio (esp_wifi_start(),
+ * esp_bt_controller_enable()), so those should reach the same three
+ * calibration waits; that path has not been tried on this machine.
+ *
+ * Reads of the listed registers flip between the normal value and its
+ * inverse every ESP32C3_RF_POLL_HOLD reads, which ends a wait for a bit to
+ * be set as well as a wait for it to be cleared. Calibration results are
+ * meaningless, as there is no radio to measure.
+ */
+#define ESP32C3_RF_POLL_HOLD 2
+
+static struct {
+    hwaddr addr;
+    unsigned reads;
+} esp32c3_rf_poll[] = {
+    { 0x6000e04c },    /* analog I2C master: txdc_cal_v70 */
+    { 0x6000e050 },    /* analog I2C master: ram_pkdet_vol_start */
+    { 0x60006174 },    /* RF front end: ram_iq_est_enable */
+    { 0x60033d14 },    /* Wi-Fi MAC: mac_init */
+};
+
+/* Whether this read of an unmodelled register returns the inverted value. */
+static bool esp32c3_rf_poll_invert(hwaddr addr)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(esp32c3_rf_poll); i++) {
+        if (esp32c3_rf_poll[i].addr == addr) {
+            return (esp32c3_rf_poll[i].reads++ / ESP32C3_RF_POLL_HOLD) & 1;
+        }
+    }
+    return false;
+}
+
+/*
+ * Free-running microsecond counter in the Bluetooth modem block. The
+ * RF test-mode code (rw_le_v9_testmode_tx and friends) times its waits by
+ * the difference between two reads of it.
+ */
+#define ESP32C3_BT_US_COUNTER_REG 0x60035000
+
 static uint64_t esp32c3_io_read(void *opaque, hwaddr addr, unsigned int size)
 {
+    if (addr + ESP32C3_IO_START_ADDR == ESP32C3_BT_US_COUNTER_REG) {
+        return (uint32_t) qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+    }
+    if (esp32c3_rf_poll_invert(addr + ESP32C3_IO_START_ADDR)) {
+        if (addr_in_range(addr + ESP32C3_IO_START_ADDR, DR_REG_RTC_I2C_BASE, DR_REG_RTC_I2C_BASE + 0x100)) {
+            return (uint32_t) ~0xffffff;
+        }
+        return 0xffffffff;
+    }
     if (addr_in_range(addr + ESP32C3_IO_START_ADDR, DR_REG_RTC_I2C_BASE, DR_REG_RTC_I2C_BASE + 0x100)) {
         return (uint32_t) 0xffffff;
     } else if (addr + ESP32C3_IO_START_ADDR == DR_REG_SYSCON_BASE + A_SYSCON_ORIGIN_REG) {
